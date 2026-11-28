@@ -5,6 +5,7 @@
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 pub type HANDLE = *mut c_void;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const MEM_COMMIT: u32 = 0x1000;
@@ -88,6 +89,10 @@ impl Maps {
             .map(|(s, r)| (s, r.clone()))
         {
             self.regions.get_mut(&s).unwrap().end = a;
+            let mut r = r;
+            if let Some((fd, base)) = r.section {
+                r.section = Some((fd, base + (a - s) as u64));
+            }
             self.regions.insert(a, r);
         }
     }
@@ -494,17 +499,26 @@ fn section_to_dmabuf(fd: i32, offset: u64, size: u64) -> Option<i32> {
     unsafe { libc::close(dev) };
     if r < 0 {
         DMA_IOCTL_FAIL.fetch_add(1, Ordering::Relaxed);
-        crate::warn!("udmabuf ioctl fd={fd} off={offset:#x} size={size:#x}: {err}");
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            let limit = std::fs::read_to_string("/sys/module/udmabuf/parameters/size_limit_mb")
+                .unwrap_or_else(|_| "unknown".into());
+            crate::warn!(
+                "udmabuf ioctl fd={fd} off={offset:#x} size={size:#x}: EINVAL: raise udmabuf.size_limit_mb to at least 128 (now {} MiB); that limit rejects 84, 96, 112 and 128 MiB ranges",
+                limit.trim()
+            );
+        } else {
+            crate::warn!("udmabuf ioctl fd={fd} off={offset:#x} size={size:#x}: {err}");
+        }
     }
     (r >= 0).then_some(r)
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
 static HOST_OK: AtomicU64 = AtomicU64::new(0);
 static HOST_FAIL: AtomicU64 = AtomicU64::new(0);
 static DMA_OK: AtomicU64 = AtomicU64::new(0);
 static DMA_FAIL: AtomicU64 = AtomicU64::new(0);
 static DMA_NO_SECTION: AtomicU64 = AtomicU64::new(0);
+static DMA_CROSSES_VIEWS: AtomicU64 = AtomicU64::new(0);
 static DMA_CROSSES_MEMFD: AtomicU64 = AtomicU64::new(0);
 static DMA_UNALIGNED: AtomicU64 = AtomicU64::new(0);
 static DMA_IOCTL_FAIL: AtomicU64 = AtomicU64::new(0);
@@ -517,11 +531,12 @@ pub fn note_dma(ok: bool) {
 }
 
 pub fn dma_status() -> String {
-    format!("    dma-buf imports: host ok {}, host failed {}, dma ok {}, dma import failed {}, no section {}, crosses memfd {}, unaligned {}, ioctl failed {}\n",
+    format!("    dma-buf imports: host ok {}, host failed {}, dma ok {}, dma import failed {}, no section {}, crosses views {}, crosses memfd {}, unaligned {}, ioctl failed {}\n",
         HOST_OK.load(Ordering::Relaxed), HOST_FAIL.load(Ordering::Relaxed),
         DMA_OK.load(Ordering::Relaxed), DMA_FAIL.load(Ordering::Relaxed),
-        DMA_NO_SECTION.load(Ordering::Relaxed), DMA_CROSSES_MEMFD.load(Ordering::Relaxed),
-        DMA_UNALIGNED.load(Ordering::Relaxed), DMA_IOCTL_FAIL.load(Ordering::Relaxed))
+        DMA_NO_SECTION.load(Ordering::Relaxed), DMA_CROSSES_VIEWS.load(Ordering::Relaxed),
+        DMA_CROSSES_MEMFD.load(Ordering::Relaxed), DMA_UNALIGNED.load(Ordering::Relaxed),
+        DMA_IOCTL_FAIL.load(Ordering::Relaxed))
 }
 
 /// The dma-buf and the exact range it covers for a host pointer inside a
@@ -531,23 +546,49 @@ pub fn dma_status() -> String {
 /// write outside the buffer and lose the device.
 pub fn host_import_source(ptr: u64, size: u64) -> Option<(i32, u64)> {
     let maps = MAPS.lock();
-    let at = ptr as usize;
-    let Some((start, r)) = maps.find(at) else {
-        DMA_NO_SECTION.fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let Some((fd, base)) = r.section else {
-        DMA_NO_SECTION.fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let off = base + (at - start) as u64;
     const PAGE: u64 = 4096;
-    if off % PAGE != 0 || size % PAGE != 0 {
+    if size == 0 || ptr % PAGE != 0 || size % PAGE != 0 {
         DMA_UNALIGNED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let end = ptr.checked_add(size)?;
+    let mut cursor = ptr;
+    let mut first: Option<(i32, u64)> = None;
+    let mut expected: Option<(i32, u64)> = None;
+    while cursor < end {
+        let Some((&s, r)) = maps.regions.range(..=cursor as usize).next_back() else {
+            DMA_NO_SECTION.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let (s, e) = (s as u64, r.end as u64);
+        let Some((fd, base)) = r.section else {
+            DMA_NO_SECTION.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if cursor >= e {
+            DMA_NO_SECTION.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let off = base + (cursor - s);
+        if off % PAGE != 0 {
+            DMA_UNALIGNED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if let Some((efd, eoff)) = expected {
+            if fd != efd || off != eoff {
+                DMA_CROSSES_VIEWS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        } else {
+            first = Some((fd, off));
+        }
+        let take = (e - cursor).min(end - cursor);
+        expected = Some((fd, off + take));
+        cursor += take;
+    }
+    let (fd, off) = first?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if size == 0 || off.checked_add(size).is_none() || unsafe { libc::fstat(fd, &mut st) } != 0 || off + size > st.st_size as u64 {
+    if off.checked_add(size).is_none() || unsafe { libc::fstat(fd, &mut st) } != 0 || off + size > st.st_size as u64 {
         DMA_CROSSES_MEMFD.fetch_add(1, Ordering::Relaxed);
         return None;
     }

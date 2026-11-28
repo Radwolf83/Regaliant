@@ -2278,7 +2278,8 @@ impl Ctx {
                         match self.import_dmabuf(fd, n, usage) {
                             Ok(r) => {
                                 crate::platform::os::note_dma(true);
-                                unsafe { libc::close(fd) };
+                                // On success the fd belongs to the driver: closing
+                                // it here would close another thread's file.
                                 return Ok(r);
                             }
                             Err(err) => {
